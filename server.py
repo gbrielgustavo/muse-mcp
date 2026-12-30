@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -33,12 +36,35 @@ DEFAULT_TIMEOUT_SECONDS = 600
 MAX_CONCURRENT_RUNS = 5
 MAX_FINAL_MESSAGE_CHARS = 12000
 MAX_ERROR_TAIL_CHARS = 3000
+MAX_CHANGED_FILES = 50
+TOOLCHAIN_CACHE_TTL_SECONDS = 300
 LOCK_DIR = Path(tempfile.gettempdir()) / "muse-mcp-locks"
+RATE_LIMIT_FILE_NAME = "rate_limit.json"
+
+TOOLCHAIN_PROBES = ("go", "gcc", "flutter", "dart", "python", "node")
+_toolchain_cache: tuple[float, str] | None = None
 
 SCOPE_REMINDER = (
     "\n\n---\n"
     "Scope constraint: Only modify files inside the current repository working directory (`cwd`). "
     "Do not touch files outside `cwd` or run destructive Git commands (e.g., reset --hard, clean -fdx, force push).\n"
+    "Verification rule: If you edit any file after your last test/lint/build command, you MUST re-run the "
+    "affected verification command(s) before finishing, or explicitly list the skipped check and reason under "
+    "`unverified`. Never fall back to generic production env vars (e.g., `DATABASE_URL`) in tests when a "
+    "dedicated test env var (e.g., `TEST_DATABASE_URL`) is absent.\n"
+    "Final summary format: End your response with a single fenced ```json block matching:\n"
+    "```json\n"
+    '{"commands_run":[{"cmd":"...","exit":0,"summary":"..."}],"edited_after_last_test":false,"unverified":[]}\n'
+    "```\n"
+)
+
+FENCED_JSON_RE = re.compile(r"```json\s*(.*?)\s*```", flags=re.DOTALL | re.IGNORECASE)
+RATE_LIMIT_PATTERN = re.compile(
+    r"(?:\b429\b|rate[ _-]?limit|too many requests|quota exceeded)",
+    flags=re.IGNORECASE,
+)
+ISO_UTC_RE = re.compile(
+    r"\b(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\b"
 )
 
 mcp = MCPServer("muse-mcp")
@@ -149,14 +175,184 @@ def preflight_check(
     return target.resolve(), True, "", None
 
 
-def collect_git_summary(cwd: Path) -> tuple[str, str]:
-    """Collect compact post-run git status --short and git diff --stat."""
+def _ms_to_iso_utc(value: Any) -> str | None:
+    if not isinstance(value, (int, float)) or value <= 0:
+        return None
+    try:
+        return (
+            dt.datetime.fromtimestamp(value / 1000.0, tz=dt.timezone.utc)
+            .strftime("%Y-%m-%dT%H:%M:%SZ")
+        )
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _utcnow() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _format_iso_utc(ts: dt.datetime) -> str:
+    return ts.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def detect_local_toolchains(force_refresh: bool = False) -> str:
+    """Detect common local toolchains via PATH (cached briefly to avoid per-call overhead)."""
+    global _toolchain_cache
+    now = time.monotonic()
+    if (
+        not force_refresh
+        and _toolchain_cache is not None
+        and (now - _toolchain_cache[0]) < TOOLCHAIN_CACHE_TTL_SECONDS
+    ):
+        return _toolchain_cache[1]
+
+    present: list[str] = []
+    missing: list[str] = []
+    try:
+        for tool in TOOLCHAIN_PROBES:
+            if shutil.which(tool):
+                present.append(tool)
+            elif tool == "gcc":
+                missing.append("gcc (go test -race / CGO unavailable)")
+            else:
+                missing.append(tool)
+    except Exception:
+        summary = "Detected local toolchains: unavailable (probe failed)"
+        _toolchain_cache = (now, summary)
+        return summary
+
+    parts = [f"present=[{', '.join(present) or 'none'}]"]
+    if missing:
+        parts.append(f"missing=[{', '.join(missing)}]")
+    summary = "Detected local toolchains: " + "; ".join(parts)
+    _toolchain_cache = (now, summary)
+    return summary
+
+
+def build_wrapper_prompt(prompt: str) -> str:
+    """Build the UTF-8 wrapper prompt sent to Muse via --prompt-file."""
+    toolchains_line = detect_local_toolchains()
+    return f"{prompt}{SCOPE_REMINDER}{toolchains_line}\n"
+
+
+def _rate_limit_file() -> Path:
+    return LOCK_DIR / RATE_LIMIT_FILE_NAME
+
+
+def is_rate_limit_error(text: str) -> bool:
+    """Return True if error text indicates an HTTP 429 / quota / rate-limit failure."""
+    return bool(text and RATE_LIMIT_PATTERN.search(text))
+
+
+def parse_rate_limit_reset_at(text: str) -> str | None:
+    """Extract the first ISO-8601 UTC reset timestamp from error text, if present."""
+    if not text:
+        return None
+    for match in ISO_UTC_RE.finditer(text):
+        raw = match.group(1)
+        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        try:
+            parsed = dt.datetime.fromisoformat(normalized)
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return _format_iso_utc(parsed)
+    return None
+
+
+def record_rate_limit_cooldown(reset_at_iso: str, reason: str) -> None:
+    """Atomically persist a cross-process 429 cooldown timestamp."""
+    LOCK_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "rate_limited_until": reset_at_iso,
+        "recorded_at": _format_iso_utc(_utcnow()),
+        "reason": truncate_tail(reason, 400),
+    }
+    target = _rate_limit_file()
+    tmp_path = target.with_name(f".rate_limit.{os.getpid()}.{time.time_ns()}.tmp")
+    try:
+        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp_path, target)
+    except OSError:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def check_rate_limit_cooldown(now: dt.datetime | None = None) -> tuple[str | None, str]:
+    """Check whether a persisted 429 cooldown is currently active.
+
+    Returns (reset_at_iso, reason) if active, or (None, "") if clear/expired.
+    """
+    path = _rate_limit_file()
+    if not path.exists():
+        return None, ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        reset_raw = str(data.get("rate_limited_until") or "")
+        if not reset_raw:
+            return None, ""
+        normalized = reset_raw[:-1] + "+00:00" if reset_raw.endswith("Z") else reset_raw
+        until = dt.datetime.fromisoformat(normalized)
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=dt.timezone.utc)
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
+        return None, ""
+
+    current = now or _utcnow()
+    if current < until:
+        return _format_iso_utc(until), str(data.get("reason") or "")
+
+    # Expired cooldown: clean up best-effort.
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return None, ""
+
+
+def _parse_changed_files(porcelain_output: str) -> list[dict[str, str]]:
+    """Convert `git status --porcelain` lines into compact {path, change} entries."""
+    items: list[dict[str, str]] = []
+    for line in porcelain_output.splitlines():
+        if len(line) < 4:
+            continue
+        code = line[:2].strip() or line[:2]
+        path_part = line[3:].strip()
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        items.append({"path": path_part, "change": code})
+        if len(items) >= MAX_CHANGED_FILES:
+            break
+    return items
+
+
+def _cap_lines(text: str, limit: int) -> str:
+    lines = [ln for ln in text.strip().splitlines() if ln.strip()]
+    if len(lines) <= limit:
+        return "\n".join(lines)
+    omitted = len(lines) - limit
+    return "\n".join(lines[:limit]) + f"\n[truncated: {omitted} more lines omitted]"
+
+
+def collect_git_details(cwd: Path) -> tuple[str, str, list[dict[str, str]], str]:
+    """Collect post-run git status --short, diff --stat, changed_files, and diff --numstat."""
     status_short = ""
     diff_stat = ""
+    changed_files: list[dict[str, str]] = []
+    diff_numstat = ""
     try:
         st = run_git(["status", "--short"], cwd)
         if st.returncode == 0:
             status_short = st.stdout.strip()
+    except Exception:
+        pass
+    try:
+        por = run_git(["status", "--porcelain"], cwd)
+        if por.returncode == 0:
+            changed_files = _parse_changed_files(por.stdout)
     except Exception:
         pass
     try:
@@ -165,6 +361,18 @@ def collect_git_summary(cwd: Path) -> tuple[str, str]:
             diff_stat = df.stdout.strip()
     except Exception:
         pass
+    try:
+        ns = run_git(["diff", "--numstat"], cwd)
+        if ns.returncode == 0:
+            diff_numstat = _cap_lines(ns.stdout, MAX_CHANGED_FILES)
+    except Exception:
+        pass
+    return status_short, diff_stat, changed_files, diff_numstat
+
+
+def collect_git_summary(cwd: Path) -> tuple[str, str]:
+    """Collect compact post-run git status --short and git diff --stat."""
+    status_short, diff_stat, _, _ = collect_git_details(cwd)
     return status_short, diff_stat
 
 
@@ -205,21 +413,87 @@ def kill_process_tree(pid: int) -> None:
             pass
 
 
-def parse_muse_jsonl(raw_stdout: str) -> tuple[str, str, bool]:
-    """Filter Muse JSONL stdout into (final_message, error_text, has_terminal_failure).
+def _extract_usage_summary(payload: dict[str, Any]) -> dict[str, Any]:
+    """Extract compact token and allowance telemetry from Muse's run.usage event."""
+    models = payload.get("models")
+    first_model = models[0] if isinstance(models, list) and models and isinstance(models[0], dict) else {}
+    usage: dict[str, Any] = {
+        "input_tokens": first_model.get("input_tokens"),
+        "cached_tokens": first_model.get("cached_tokens"),
+        "output_tokens": first_model.get("output_tokens"),
+        "reasoning_tokens": first_model.get("reasoning_tokens"),
+        "calls": payload.get("calls"),
+        "completed_calls": payload.get("completed_calls"),
+        "failed_calls": payload.get("failed_calls"),
+    }
+    allowance = payload.get("allowance")
+    if isinstance(allowance, dict):
+        window = allowance.get("window") if isinstance(allowance.get("window"), dict) else {}
+        weekly = allowance.get("weekly") if isinstance(allowance.get("weekly"), dict) else {}
+        usage["allowance"] = {
+            "window_used_percent": window.get("used_percent"),
+            "window_resets_at": _ms_to_iso_utc(window.get("resets_at_ms")),
+            "weekly_used_percent": weekly.get("used_percent"),
+            "weekly_resets_at": _ms_to_iso_utc(weekly.get("resets_at_ms")),
+        }
+    return usage
+
+
+def parse_muse_summary_block(final_message: str) -> tuple[dict[str, Any] | None, str]:
+    """Defensively parse the trailing fenced ```json summary block from Muse's response.
+
+    Returns (parsed_summary_or_None, non_fatal_warning).
+    """
+    matches = list(FENCED_JSON_RE.finditer(final_message or ""))
+    if not matches:
+        return None, "parsed_summary missing from final_message (expected trailing ```json block)."
+    raw_json = matches[-1].group(1)
+    try:
+        data = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return None, "parsed_summary JSON block was malformed; continuing with raw final_message."
+    if not isinstance(data, dict):
+        return None, "parsed_summary JSON block was not an object; continuing with raw final_message."
+
+    commands_run = data.get("commands_run")
+    edited_after = data.get("edited_after_last_test")
+    unverified = data.get("unverified")
+    if (
+        not isinstance(commands_run, list)
+        or not isinstance(edited_after, bool)
+        or not isinstance(unverified, list)
+    ):
+        return (
+            None,
+            "parsed_summary JSON block missing expected keys (commands_run, edited_after_last_test, unverified).",
+        )
+    return (
+        {
+            "commands_run": commands_run,
+            "edited_after_last_test": edited_after,
+            "unverified": [str(item) for item in unverified],
+        },
+        "",
+    )
+
+
+def parse_muse_jsonl_detailed(raw_stdout: str) -> tuple[str, str, bool, dict[str, Any] | None]:
+    """Filter Muse JSONL stdout into (final_message, error_text, has_terminal_failure, usage).
 
     Verified Muse Code 1.5.4 event schema:
     - Terminal event: payload_type starts with "run.terminal." (e.g., "run.terminal.completed"),
       payload = {"kind": "run_terminal", "terminal": "completed" | ..., "text": str, "reason": str | None}
     - Streaming fallback: payload_type == "run.output.delta",
       payload = {"kind": "run_output_delta", "text": str}
-    All intermediate task lifecycle, tool results, usage, and non-JSON banner lines are ignored.
+    - Usage telemetry: payload_type == "run.usage", payload = {"kind": "run_usage", ...}
+    All intermediate task lifecycle, tool results, and non-JSON banner lines are ignored.
     """
     terminal_text: str | None = None
     terminal_error: str | None = None
     terminal_failed = False
     delta_chunks: list[str] = []
     error_lines: list[str] = []
+    usage: dict[str, Any] | None = None
 
     for line in raw_stdout.splitlines():
         stripped = line.strip()
@@ -266,6 +540,9 @@ def parse_muse_jsonl(raw_stdout: str) -> tuple[str, str, bool]:
             if isinstance(chunk, str):
                 delta_chunks.append(chunk)
 
+        elif payload_type == "run.usage" or payload.get("kind") == "run_usage":
+            usage = _extract_usage_summary(payload)
+
         elif "error" in payload_type.lower() or payload.get("kind") in ("error", "run_error"):
             msg = payload.get("message") or payload.get("error") or payload.get("reason")
             if msg:
@@ -284,16 +561,36 @@ def parse_muse_jsonl(raw_stdout: str) -> tuple[str, str, bool]:
     err_parts.extend(error_lines)
     error_text = "\n".join(err_parts).strip()
 
+    return final_message, error_text, terminal_failed, usage
+
+
+def parse_muse_jsonl(raw_stdout: str) -> tuple[str, str, bool]:
+    """Backwards-compatible wrapper returning (final_message, error_text, has_terminal_failure)."""
+    final_message, error_text, terminal_failed, _ = parse_muse_jsonl_detailed(raw_stdout)
     return final_message, error_text, terminal_failed
 
 
-def _blocked_response(message: str) -> dict[str, Any]:
+def _blocked_response(
+    message: str,
+    *,
+    status: str = "blocked_preflight",
+    error_kind: str = "blocked_preflight",
+    rate_limit_reset_at: str | None = None,
+    duration_seconds: float = 0.0,
+) -> dict[str, Any]:
     return {
-        "status": "blocked_preflight",
+        "status": status,
+        "error_kind": error_kind,
+        "rate_limit_reset_at": rate_limit_reset_at,
         "exit_code": None,
+        "duration_seconds": round(duration_seconds, 2),
         "final_message": "",
+        "parsed_summary": None,
+        "usage": None,
         "git_status_short": "",
         "git_diff_stat": "",
+        "changed_files": [],
+        "git_diff_numstat": "",
         "warning": "",
         "error_tail": truncate_tail(message, MAX_ERROR_TAIL_CHARS),
     }
@@ -409,26 +706,49 @@ def _execute_muse(
     allow_concurrent_writes: bool = False,
 ) -> dict[str, Any]:
     """Core implementation of run_muse_task (separated for straightforward unit testing)."""
+    started_at = time.monotonic()
+
+    cooldown_reset, cooldown_reason = check_rate_limit_cooldown()
+    if cooldown_reset:
+        msg = f"Muse quota cooldown active until {cooldown_reset}; skipping doomed run."
+        if cooldown_reason:
+            msg = f"{msg}\n{cooldown_reason}"
+        return _blocked_response(
+            msg,
+            status="rate_limited",
+            error_kind="rate_limit_429",
+            rate_limit_reset_at=cooldown_reset,
+            duration_seconds=time.monotonic() - started_at,
+        )
+
     repo_path, is_git_repo, warning, preflight_error = preflight_check(
         cwd, allow_dirty=allow_dirty
     )
     if preflight_error or repo_path is None:
-        return _blocked_response(preflight_error or "Pre-flight check failed.")
+        return _blocked_response(
+            preflight_error or "Pre-flight check failed.",
+            duration_seconds=time.monotonic() - started_at,
+        )
 
     image_paths, image_error = validate_images(images)
     if image_error:
-        return _blocked_response(image_error)
+        return _blocked_response(
+            image_error,
+            duration_seconds=time.monotonic() - started_at,
+        )
 
     muse_path = resolve_muse_executable()
     if not muse_path:
-        return _blocked_response("muse executable not found on PATH.")
+        return _blocked_response(
+            "muse executable not found on PATH.",
+            duration_seconds=time.monotonic() - started_at,
+        )
 
     warnings: list[str] = [warning] if warning else []
     if allow_concurrent_writes and not read_only:
         warnings.append(
             "Per-cwd write lock bypassed because allow_concurrent_writes=True; concurrent edits in the same folder may collide."
         )
-    warning = "\n".join(warnings)
 
     clamped_steps = clamp_int(max_steps, MIN_MAX_STEPS, MAX_MAX_STEPS)
     clamped_timeout = clamp_int(timeout_seconds, MIN_TIMEOUT_SECONDS, MAX_TIMEOUT_SECONDS)
@@ -439,7 +759,10 @@ def _execute_muse(
         allow_concurrent_writes=allow_concurrent_writes,
     ) as guard_error:
         if guard_error:
-            return _blocked_response(guard_error)
+            return _blocked_response(
+                guard_error,
+                duration_seconds=time.monotonic() - started_at,
+            )
 
         prompt_file_path: str | None = None
         try:
@@ -450,8 +773,7 @@ def _execute_muse(
                 prefix="muse_prompt_",
                 delete=False,
             ) as tf:
-                tf.write(prompt)
-                tf.write(SCOPE_REMINDER)
+                tf.write(build_wrapper_prompt(prompt))
                 prompt_file_path = tf.name
 
             muse_args = [
@@ -499,9 +821,9 @@ def _execute_muse(
                     stdout, stderr = proc.communicate(timeout=10)
                 except Exception:
                     stdout, stderr = "", ""
-                final_msg, parsed_err, _ = parse_muse_jsonl(stdout or "")
-                git_status_short, git_diff_stat = (
-                    collect_git_summary(repo_path) if is_git_repo else ("", "")
+                final_msg, parsed_err, _, usage = parse_muse_jsonl_detailed(stdout or "")
+                git_status_short, git_diff_stat, changed_files, git_diff_numstat = (
+                    collect_git_details(repo_path) if is_git_repo else ("", "", [], "")
                 )
                 err_source = "\n".join(p for p in [parsed_err, stderr or ""] if p.strip())
                 timeout_note = (
@@ -511,35 +833,84 @@ def _execute_muse(
                     timeout_note = f"{timeout_note}\n{err_source}"
                 return {
                     "status": "timeout",
+                    "error_kind": "timeout",
+                    "rate_limit_reset_at": None,
                     "exit_code": None,
+                    "duration_seconds": round(time.monotonic() - started_at, 2),
                     "final_message": truncate_head(final_msg, MAX_FINAL_MESSAGE_CHARS),
+                    "parsed_summary": None,
+                    "usage": usage,
                     "git_status_short": git_status_short,
                     "git_diff_stat": git_diff_stat,
-                    "warning": warning,
+                    "changed_files": changed_files,
+                    "git_diff_numstat": git_diff_numstat,
+                    "warning": "\n".join(warnings),
                     "error_tail": truncate_tail(timeout_note, MAX_ERROR_TAIL_CHARS),
                 }
 
             exit_code = proc.returncode
-            final_msg, parsed_err, terminal_failed = parse_muse_jsonl(stdout or "")
-            git_status_short, git_diff_stat = (
-                collect_git_summary(repo_path) if is_git_repo else ("", "")
+            final_msg, parsed_err, terminal_failed, usage = parse_muse_jsonl_detailed(stdout or "")
+            git_status_short, git_diff_stat, changed_files, git_diff_numstat = (
+                collect_git_details(repo_path) if is_git_repo else ("", "", [], "")
             )
 
             succeeded = exit_code == 0 and not terminal_failed
-            result: dict[str, Any] = {
-                "status": "ok" if succeeded else "error",
+            parsed_summary: dict[str, Any] | None = None
+            if succeeded:
+                parsed_summary, summary_warning = parse_muse_summary_block(final_msg)
+                if summary_warning:
+                    warnings.append(summary_warning)
+                return {
+                    "status": "ok",
+                    "error_kind": None,
+                    "rate_limit_reset_at": None,
+                    "exit_code": exit_code,
+                    "duration_seconds": round(time.monotonic() - started_at, 2),
+                    "final_message": truncate_head(final_msg, MAX_FINAL_MESSAGE_CHARS),
+                    "parsed_summary": parsed_summary,
+                    "usage": usage,
+                    "git_status_short": git_status_short,
+                    "git_diff_stat": git_diff_stat,
+                    "changed_files": changed_files,
+                    "git_diff_numstat": git_diff_numstat,
+                    "warning": "\n".join(warnings),
+                    "error_tail": "",
+                }
+
+            err_source = "\n".join(p for p in [parsed_err, stderr or ""] if p.strip())
+            reset_at: str | None = None
+            error_kind = "nonzero_exit"
+            if is_rate_limit_error(err_source) or is_rate_limit_error(final_msg):
+                error_kind = "rate_limit_429"
+                reset_at = parse_rate_limit_reset_at(err_source) or parse_rate_limit_reset_at(
+                    final_msg
+                )
+                if reset_at:
+                    record_rate_limit_cooldown(reset_at, err_source or final_msg)
+
+            return {
+                "status": "rate_limited" if error_kind == "rate_limit_429" else "error",
+                "error_kind": error_kind,
+                "rate_limit_reset_at": reset_at,
                 "exit_code": exit_code,
+                "duration_seconds": round(time.monotonic() - started_at, 2),
                 "final_message": truncate_head(final_msg, MAX_FINAL_MESSAGE_CHARS),
+                "parsed_summary": None,
+                "usage": usage,
                 "git_status_short": git_status_short,
                 "git_diff_stat": git_diff_stat,
-                "warning": warning,
+                "changed_files": changed_files,
+                "git_diff_numstat": git_diff_numstat,
+                "warning": "\n".join(warnings),
+                "error_tail": truncate_tail(err_source, MAX_ERROR_TAIL_CHARS),
             }
-            if not succeeded:
-                err_source = "\n".join(p for p in [parsed_err, stderr or ""] if p.strip())
-                result["error_tail"] = truncate_tail(err_source, MAX_ERROR_TAIL_CHARS)
-            else:
-                result["error_tail"] = ""
-            return result
+        except Exception as exc:
+            return _blocked_response(
+                f"Internal error in muse-mcp: {exc}",
+                status="error",
+                error_kind="internal_error",
+                duration_seconds=time.monotonic() - started_at,
+            )
         finally:
             if prompt_file_path:
                 try:
@@ -577,6 +948,14 @@ def run_muse_task(
     Model (`muse-ember-1.1`), reasoning effort (`max`), contributor mode (`off`),
     no-session-log, trust-workspace, disabled sandbox, and disabled approvals are
     locked server-side.
+
+    Returns a single JSON object containing status, error_kind, rate_limit_reset_at,
+    exit_code, duration_seconds, final_message, parsed_summary (best-effort), usage
+    (tokens/allowance from run.usage when present), git_status_short, git_diff_stat,
+    changed_files, git_diff_numstat, warning, and error_tail.
+
+    Cross-process 429 cooldowns are persisted in the shared lock directory so
+    subsequent calls fail fast with `status: "rate_limited"` until reset time.
 
     IMPORTANT: Do not trust `status: "ok"` alone—always review `git diff` (when in
     a Git repo) and run project tests/builds to verify Muse's changes.

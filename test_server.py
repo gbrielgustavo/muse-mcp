@@ -181,7 +181,7 @@ class TestMuseMCPServer(unittest.TestCase):
                     "payload": {
                         "kind": "run_terminal",
                         "terminal": "completed",
-                        "text": "Listed hello.txt",
+                        "text": "Listed hello.txt\n```json\n{\"commands_run\":[{\"cmd\":\"ls\",\"exit\":0,\"summary\":\"ok\"}],\"edited_after_last_test\":false,\"unverified\":[]}\n```",
                         "reason": None,
                     },
                 }
@@ -189,25 +189,33 @@ class TestMuseMCPServer(unittest.TestCase):
                 return proc
 
             with (
+                patch("server.LOCK_DIR", Path(tmp) / "locks"),
                 patch("server.resolve_muse_executable", return_value=r"C:\fake\muse.cmd"),
                 patch("server.preflight_check", return_value=(repo.resolve(), True, "", None)),
-                patch("server.collect_git_summary", return_value=("", "")),
+                patch("server.collect_git_details", return_value=("", "", [], "")),
                 patch("server.subprocess.Popen", side_effect=fake_popen),
             ):
                 result = _call(
                     prompt="Check hello.txt",
                     cwd=str(repo),
                     max_steps=999,  # should clamp to 100
-                    timeout_seconds=5,  # should clamp to 30
+                    timeout_seconds=5,  # should clamp to 600
                 )
 
             self.assertEqual(result["status"], "ok")
+            self.assertIsNone(result["error_kind"])
             self.assertEqual(result["exit_code"], 0)
-            self.assertEqual(result["final_message"], "Listed hello.txt")
+            self.assertIsInstance(result["duration_seconds"], (int, float))
+            self.assertIsNotNone(result["parsed_summary"])
+            self.assertEqual(result["parsed_summary"]["edited_after_last_test"], False)
             self.assertTrue(captured["pf_exists_during_run"])
             self.assertFalse(os.path.exists(str(captured["pf_path"])))
-            self.assertIn("Check hello.txt", str(captured["pf_contents"]))
-            self.assertIn("Scope constraint:", str(captured["pf_contents"]))
+            pf_contents = str(captured["pf_contents"])
+            self.assertIn("Check hello.txt", pf_contents)
+            self.assertIn("Scope constraint:", pf_contents)
+            self.assertIn("Verification rule:", pf_contents)
+            self.assertIn("DATABASE_URL", pf_contents)
+            self.assertIn("Detected local toolchains:", pf_contents)
 
             cmd_str = str(captured["cmd_str"])
             self.assertIn("--model muse-ember-1.1", cmd_str)
@@ -383,6 +391,143 @@ class TestMuseMCPServer(unittest.TestCase):
                     self.assertIn("already running", str(err2))
                 with server.acquire_run_guards(repo, read_only=True) as err3:
                     self.assertIsNone(err3)
+
+    def test_parsed_summary_valid_missing_malformed(self) -> None:
+        valid = (
+            "All done.\n"
+            "```json\n"
+            '{"commands_run":[{"cmd":"pytest","exit":0,"summary":"passed"}],"edited_after_last_test":false,"unverified":["e2e"]}\n'
+            "```"
+        )
+        parsed, warn = server.parse_muse_summary_block(valid)
+        self.assertEqual(warn, "")
+        assert parsed is not None
+        self.assertEqual(parsed["unverified"], ["e2e"])
+        self.assertFalse(parsed["edited_after_last_test"])
+
+        missing, warn_missing = server.parse_muse_summary_block("Just plain text.")
+        self.assertIsNone(missing)
+        self.assertIn("missing", warn_missing.lower())
+
+        malformed, warn_bad = server.parse_muse_summary_block("```json\n{not valid json\n```")
+        self.assertIsNone(malformed)
+        self.assertIn("malformed", warn_bad.lower())
+
+        wrong_keys, warn_keys = server.parse_muse_summary_block('```json\n{"foo": "bar"}\n```')
+        self.assertIsNone(wrong_keys)
+        self.assertIn("missing expected keys", warn_keys.lower())
+
+    def test_usage_telemetry_extracted_from_jsonl(self) -> None:
+        lines = [
+            json.dumps(
+                {
+                    "payload_type": "run.usage",
+                    "payload": {
+                        "kind": "run_usage",
+                        "models": [
+                            {
+                                "model": "muse-ember-1.1",
+                                "input_tokens": 12345,
+                                "cached_tokens": 5000,
+                                "output_tokens": 321,
+                                "reasoning_tokens": 100,
+                            }
+                        ],
+                        "calls": 2,
+                        "completed_calls": 2,
+                        "failed_calls": 0,
+                        "allowance": {
+                            "window": {"used_percent": 12, "resets_at_ms": 1798060278000},
+                            "weekly": {"used_percent": 3, "resets_at_ms": 1798416000000},
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "payload_type": "run.terminal.completed",
+                    "payload": {"kind": "run_terminal", "terminal": "completed", "text": "ok"},
+                }
+            ),
+        ]
+        msg, err, failed, usage = server.parse_muse_jsonl_detailed("\n".join(lines))
+        self.assertEqual(msg, "ok")
+        self.assertEqual(err, "")
+        self.assertFalse(failed)
+        assert usage is not None
+        self.assertEqual(usage["input_tokens"], 12345)
+        self.assertEqual(usage["allowance"]["window_used_percent"], 12)
+        self.assertIsNotNone(usage["allowance"]["window_resets_at"])
+
+    def test_changed_files_and_numstat_parsing(self) -> None:
+        porcelain = " M src/app.py\n?? tests/test_new.py\nR  old.py -> new.py\n"
+        changed = server._parse_changed_files(porcelain)
+        self.assertEqual(
+            changed,
+            [
+                {"path": "src/app.py", "change": "M"},
+                {"path": "tests/test_new.py", "change": "??"},
+                {"path": "new.py", "change": "R"},
+            ],
+        )
+        many = "\n".join(f"{i}\t0\tfile_{i}.py" for i in range(60))
+        capped = server._cap_lines(many, 50)
+        self.assertIn("truncated: 10 more lines omitted", capped)
+
+    def test_429_cooldown_fast_fail_expiry_and_manual_clear(self) -> None:
+        import datetime as dt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_dir = Path(tmp) / "locks"
+            with patch("server.LOCK_DIR", lock_dir):
+                reset_text = "HTTP 429 Too Many Requests: quota exceeded, resets at 2027-01-04T00:00:00Z"
+                self.assertTrue(server.is_rate_limit_error(reset_text))
+                parsed_reset = server.parse_rate_limit_reset_at(reset_text)
+                self.assertEqual(parsed_reset, "2027-01-04T00:00:00Z")
+
+                server.record_rate_limit_cooldown(parsed_reset, reset_text)
+                active_reset, reason = server.check_rate_limit_cooldown(
+                    now=dt.datetime(2027, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc)
+                )
+                self.assertEqual(active_reset, "2027-01-04T00:00:00Z")
+                self.assertIn("429", reason)
+
+                # Fast-fail before spawning subprocess
+                with (
+                    patch("server._utcnow", return_value=dt.datetime(2027, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc)),
+                    patch("server.subprocess.Popen") as mock_popen,
+                ):
+                    result = _call("Do work", str(tmp))
+                    mock_popen.assert_not_called()
+                    self.assertEqual(result["status"], "rate_limited")
+                    self.assertEqual(result["error_kind"], "rate_limit_429")
+                    self.assertEqual(result["rate_limit_reset_at"], "2027-01-04T00:00:00Z")
+
+                # Expired cooldown clears automatically
+                expired_reset, _ = server.check_rate_limit_cooldown(
+                    now=dt.datetime(2027, 1, 4, 0, 0, 1, tzinfo=dt.timezone.utc)
+                )
+                self.assertIsNone(expired_reset)
+                self.assertFalse((lock_dir / server.RATE_LIMIT_FILE_NAME).exists())
+
+                # Manual clear works
+                server.record_rate_limit_cooldown("2027-01-10T00:00:00Z", "429")
+                (lock_dir / server.RATE_LIMIT_FILE_NAME).unlink()
+                cleared_reset, _ = server.check_rate_limit_cooldown(
+                    now=dt.datetime(2027, 1, 1, 0, 0, 0, tzinfo=dt.timezone.utc)
+                )
+                self.assertIsNone(cleared_reset)
+
+    def test_toolchain_detection_fallback(self) -> None:
+        with patch("server.shutil.which", side_effect=lambda name: f"/bin/{name}" if name in ("go", "python") else None):
+            summary = server.detect_local_toolchains(force_refresh=True)
+            self.assertIn("present=[go, python]", summary)
+            self.assertIn("gcc (go test -race / CGO unavailable)", summary)
+            self.assertIn("flutter", summary)
+
+        with patch("server.shutil.which", side_effect=OSError("boom")):
+            fallback = server.detect_local_toolchains(force_refresh=True)
+            self.assertIn("unavailable", fallback)
 
     def test_global_concurrency_cap_enforced(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -127,17 +127,24 @@ The orchestrator calls `run_muse_task` with the following parameters.
 
 ### Return Payload
 
-Returned as a single compact JSON string (no duplicate `structuredContent` wrapper). Intermediate tool outputs, reasoning traces, and usage telemetry are stripped.
+Returned as a single compact JSON string (no duplicate `structuredContent` wrapper). Intermediate tool outputs and reasoning traces are stripped.
 
 | Field | Type | Description |
 | :--- | :--- | :--- |
-| `status` | `str` | `"ok"`, `"error"`, `"timeout"`, or `"blocked_preflight"` |
-| `exit_code` | `int \| None` | Muse process exit code (`null` on timeout or preflight block) |
+| `status` | `str` | `"ok"`, `"error"`, `"timeout"`, `"rate_limited"`, or `"blocked_preflight"` |
+| `error_kind` | `str \| null` | `null`, `"blocked_preflight"`, `"rate_limit_429"`, `"timeout"`, `"nonzero_exit"`, or `"internal_error"` |
+| `rate_limit_reset_at` | `str \| null` | ISO-8601 UTC reset timestamp parsed from a `429` error or active cooldown |
+| `exit_code` | `int \| null` | Muse process exit code (`null` on timeout, rate-limit fast-fail, or preflight block) |
+| `duration_seconds` | `float` | Wall-clock run duration in seconds |
 | `final_message` | `str` | Muse's final response, capped at `12,000` characters with a truncation notice if exceeded |
+| `parsed_summary` | `dict \| null` | Best-effort parsed trailing ```` ```json ```` block (`commands_run`, `edited_after_last_test`, `unverified`); `null` with a non-fatal warning if absent or malformed |
+| `usage` | `dict \| null` | Compact token and allowance telemetry extracted from Muse's `run.usage` event (`input_tokens`, `cached_tokens`, `output_tokens`, `reasoning_tokens`, `calls`, `allowance.window_*`, `allowance.weekly_*`) |
 | `git_status_short` | `str` | Post-run `git status --short` (empty for non-Git folders) |
 | `git_diff_stat` | `str` | Post-run `git diff --stat` (empty for non-Git folders) |
-| `warning` | `str` | Warnings joined by `\n` (non-Git folder, `allow_dirty=True`, or `allow_concurrent_writes=True`) |
-| `error_tail` | `str` | Populated on failure/timeout/preflight block; capped at the last `3,000` characters |
+| `changed_files` | `list[dict]` | Up to 50 `{path, change}` entries from `git status --porcelain` (empty for non-Git folders) |
+| `git_diff_numstat` | `str` | Compact per-file `+/-` counts from `git diff --numstat` (up to 50 lines; empty for non-Git folders) |
+| `warning` | `str` | Warnings joined by `\n` (non-Git folder, `allow_dirty=True`, `allow_concurrent_writes=True`, or missing/malformed `parsed_summary`) |
+| `error_tail` | `str` | Populated on failure/timeout/preflight block/rate-limit; capped at the last `3,000` characters |
 
 > **Verification rule:** `status: "ok"` only means Muse exited cleanly. Always review `git diff` (when in a Git repo) and run your project's tests or build.
 
@@ -175,6 +182,20 @@ Additional server-side protections:
 - **Windows shim handling**: Dispatches `muse.cmd` / `.bat` via `cmd.exe /d /s /c` with `subprocess.list2cmdline` quoting and no raw shell interpolation.
 - **Cross-process concurrency limits**: OS-level lock files (`msvcrt.locking` on Windows) in `%TEMP%\muse-mcp-locks\` coordinate across Codex, Antigravity, and Claude Code — max **5** simultaneous runs globally and **1 writer per `cwd`** (unless `read_only=True` or `allow_concurrent_writes=True`). Locks release automatically if a process crashes.
 - **Strict `stdio` framing**: `server.py` never prints logs or warnings to `stdout`.
+- **Hard re-test & env safety rules**: Appended to every wrapper prompt — Muse must re-run affected tests/builds if it edits any file after its last test (or list skipped checks under `unverified`), never fall back to generic prod env vars (e.g., `DATABASE_URL`) when a test env var is absent, and end with a small JSON summary block.
+- **Cached toolchain detection**: Injects a compact `Detected local toolchains` line (`go`, `gcc`/CGO, `flutter`, `dart`, `python`, `node`, cached 5 min) so Muse knows what is installed vs. missing before planning verification.
+- **Cross-process `429` cooldown**: When Muse fails with HTTP `429` and a reset timestamp, `server.py` atomically writes `%TEMP%\muse-mcp-locks\rate_limit.json`. Subsequent calls from any client fail fast with `status: "rate_limited"` until reset time (and auto-clear once expired).
+
+### Quota & Missing Toolchain Notes
+
+- **Official Muse quota telemetry**: Muse Code CLI officially supports `muse usage --json` (no model turn), and `muse exec --json` emits a `run.usage` event on every run (surfaced under `usage`).
+- **Manually clearing a `429` cooldown** (e.g., after upgrading a plan or an early reset):
+  ```powershell
+  Remove-Item "$env:TEMP\muse-mcp-locks\rate_limit.json" -ErrorAction SilentlyContinue
+  ```
+- **Handling missing local toolchains** (two safe options, without giving Muse unrestricted SSH):
+  1. **Install locally on Windows**: e.g., install `flutter`/`dart` SDK, `gcc` (MinGW/MSYS2/WinLibs) for `go test -race` / CGO, and a disposable local `TEST_DATABASE_URL` (Docker/Postgres).
+  2. **Allowlisted verification hook (optional)**: Run tests inside a disposable `/tmp` clone on WSL or a remote dev box via a fixed wrapper script triggered by the orchestrator — never exposing raw SSH credentials or production databases to Muse.
 
 ---
 
